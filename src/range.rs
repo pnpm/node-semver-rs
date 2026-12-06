@@ -764,8 +764,7 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
         "operation range (ex: >= 1.2.3)",
         map(
             tuple((operation, preceded(space0, partial_version))),
-            |parsed| {
-                match parsed {
+            |parsed| match parsed {
                 (GreaterThanEquals, partial) => {
                     BoundSet::at_least(Predicate::Including(partial.into()))
                 }
@@ -851,7 +850,7 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                         pre_release,
                         ..
                     },
-                ) => BoundSet::exact( Version {
+                ) => BoundSet::exact(Version {
                     major,
                     minor,
                     patch,
@@ -866,9 +865,7 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                         ..
                     },
                 ) => BoundSet::new(
-                    Bound::Lower(Predicate::Including(
-                        (major, minor, 0).into(),
-                    )),
+                    Bound::Lower(Predicate::Including((major, minor, 0).into())),
                     Bound::Upper(Predicate::Excluding(Version {
                         major,
                         minor: minor + 1,
@@ -880,13 +877,10 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                 (
                     Exact,
                     Partial {
-                        major: Some(major),
-                        ..
+                        major: Some(major), ..
                     },
                 ) => BoundSet::new(
-                    Bound::Lower(Predicate::Including(
-                        (major, 0, 0).into(),
-                    )),
+                    Bound::Lower(Predicate::Including((major, 0, 0).into())),
                     Bound::Upper(Predicate::Excluding(Version {
                         major: major + 1,
                         minor: 0,
@@ -895,8 +889,10 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                         build: vec![],
                     })),
                 ),
-                _ => unreachable!("Failed to parse operation. This should not happen and should be reported as a bug, while parsing {}", input),
-            }
+                // `=*` is the X-Range `*`, as it is in npm: any version.
+                (Exact, Partial { major: None, .. }) => {
+                    BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
+                }
             },
         ),
     )(input)
@@ -1021,12 +1017,17 @@ fn tilde(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>>
     context(
         "tilde version range (ex: ~1.2.3)",
         map(tuple((tilde_gt, partial_version)), |parsed| match parsed {
+            // A wildcard major or minor ends the version, and what follows
+            // it is ignored, as it is in npm: `~*` is any version, and
+            // `~1.x.3` is `~1`.
+            (_, Partial { major: None, .. }) => {
+                BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
+            }
             (
-                Some(_gt),
+                _,
                 Partial {
                     major: Some(major),
                     minor: None,
-                    patch: None,
                     ..
                 },
             ) => BoundSet::new(
@@ -1083,19 +1084,6 @@ fn tilde(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>>
                 Bound::Lower(Predicate::Including((major, minor, 0).into())),
                 Bound::Upper(Predicate::Excluding((major, minor + 1, 0, 0).into())),
             ),
-            (
-                None,
-                Partial {
-                    major: Some(major),
-                    minor: None,
-                    patch: None,
-                    ..
-                },
-            ) => BoundSet::new(
-                Bound::Lower(Predicate::Including((major, 0, 0).into())),
-                Bound::Upper(Predicate::Excluding((major + 1, 0, 0, 0).into())),
-            ),
-            _ => unreachable!("This should not have parsed: {}", input),
         }),
     )(input)
 }
@@ -1829,6 +1817,27 @@ mod tests {
         caret_weird => ["^ 1.2 ^ 1", ">=1.2.0 <2.0.0-0"],
         loose_eq1 => ["=0.7", ">=0.7.0 <0.8.0-0"],
         loose_eq2 => ["=1", ">=1.0.0 <2.0.0-0"],
+        exact_asterisk => ["=*", ">=0.0.0"],
+        exact_asterisk_spaced => ["= *", ">=0.0.0"],
+        exact_x => ["=x", ">=0.0.0"],
+        exact_upper_x => ["=X", ">=0.0.0"],
+        exact_asterisk_full => ["=*.*.*", ">=0.0.0"],
+        exact_v_asterisk => ["=v*", ">=0.0.0"],
+        // npm rejects `=x.1`. This crate reads `x.1` as `*`, and `=x.1` too.
+        exact_x_minor => ["=x.1", ">=0.0.0"],
+        exact_asterisk_in_range => ["=* <2.0.0", ">=0.0.0 <2.0.0"],
+        exact_asterisk_or => ["=* || 1.0.0", ">=0.0.0||1.0.0"],
+        tilde_asterisk => ["~*", ">=0.0.0"],
+        tilde_asterisk_spaced => ["~ *", ">=0.0.0"],
+        tilde_x => ["~x", ">=0.0.0"],
+        tilde_x_minor_x => ["~x.x", ">=0.0.0"],
+        tilde_asterisk_minor => ["~*.1", ">=0.0.0"],
+        tilde_v_asterisk => ["~v*", ">=0.0.0"],
+        tilde_greater_than_asterisk => ["~>*", ">=0.0.0"],
+        tilde_greater_than_x_spaced => ["~ > x", ">=0.0.0"],
+        tilde_minor_x_patch => ["~0.x.0", ">=0.0.0 <1.0.0-0"],
+        tilde_greater_than_minor_x_patch => ["~>1.x.3", ">=1.0.0 <2.0.0-0"],
+        tilde_asterisk_in_range => [">=1.0.0 ~*", ">=1.0.0"],
         consistent => ["^1.0.1", ">=1.0.1 <2.0.0-0"],
         consistent2 => [">=1.0.1 <2.0.0-0", ">=1.0.1 <2.0.0-0"],
     ];
