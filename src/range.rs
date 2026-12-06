@@ -786,6 +786,12 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                         ..
                     },
                 ) => BoundSet::at_least(Predicate::Including((major + 1, 0, 0).into())),
+                // No version lies above or below every version, so `>*` and
+                // `<*` admit none. npm writes both as `<0.0.0-0`, which no
+                // version precedes, prerelease or not.
+                (GreaterThan | LessThan, Partial { major: None, .. }) => {
+                    BoundSet::at_most(Predicate::Excluding((0, 0, 0, 0).into()))
+                }
                 (GreaterThan, partial) => BoundSet::at_least(Predicate::Excluding(partial.into())),
                 (
                     LessThan,
@@ -1094,10 +1100,15 @@ fn caret(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>>
         map(
             preceded(tuple((tag("^"), space0)), partial_version),
             |parsed| match parsed {
+                // A wildcard major or minor ends the version, and what
+                // follows it is ignored, as it is in npm: `^*` is any
+                // version, and `^1.x.3` is `^1`.
+                Partial { major: None, .. } => {
+                    BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
+                }
                 Partial {
                     major: Some(0),
                     minor: None,
-                    patch: None,
                     ..
                 } => BoundSet::at_most(Predicate::Excluding((1, 0, 0, 0).into())),
                 Partial {
@@ -1113,7 +1124,6 @@ fn caret(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>>
                 Partial {
                     major: Some(major),
                     minor: None,
-                    patch: None,
                     ..
                 } => BoundSet::new(
                     Bound::Lower(Predicate::Including((major, 0, 0).into())),
@@ -1148,7 +1158,6 @@ fn caret(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>>
                         (n, _, _) => Version::from((n + 1, 0, 0, 0)),
                     })),
                 ),
-                _ => None,
             },
         ),
     )(input)
@@ -1713,6 +1722,44 @@ mod satisfies_ranges_tests {
             "above patch but pre-release"
         );
     }
+
+    #[test]
+    fn caret_wildcard() {
+        let range = Range::parse("^*").unwrap();
+
+        assert!(range.satisfies(&(0, 0, 0).into()), "lowest release");
+        assert!(range.satisfies(&(1, 2, 3).into()), "release");
+        refute!(
+            range.satisfies(&Version::parse("1.2.3-alpha").unwrap()),
+            "pre-release"
+        );
+    }
+
+    #[test]
+    fn greater_than_wildcard() {
+        let range = Range::parse(">*").unwrap();
+
+        refute!(range.satisfies(&(0, 0, 0).into()), "lowest release");
+        refute!(range.satisfies(&(1, 2, 3).into()), "release");
+        refute!(
+            range.satisfies(&Version::parse("0.0.0-0").unwrap()),
+            "lowest pre-release"
+        );
+    }
+
+    /// `allows_any` leaves out the pre-release rule that `satisfies`
+    /// applies, so a pre-release of 0.0.0 shows whether `<*` ends below
+    /// every version or only below every release.
+    #[test]
+    fn less_than_wildcard() {
+        let range = Range::parse("<*").unwrap();
+
+        refute!(range.satisfies(&(0, 0, 0).into()), "lowest release");
+        refute!(
+            range.allows_any(&Range::parse("0.0.0-alpha").unwrap()),
+            "pre-release of the lowest release"
+        );
+    }
 }
 
 /// https://github.com/npm/node-semver/blob/master/test/fixtures/range-parse.js
@@ -1838,14 +1885,31 @@ mod tests {
         tilde_minor_x_patch => ["~0.x.0", ">=0.0.0 <1.0.0-0"],
         tilde_greater_than_minor_x_patch => ["~>1.x.3", ">=1.0.0 <2.0.0-0"],
         tilde_asterisk_in_range => [">=1.0.0 ~*", ">=1.0.0"],
+        caret_asterisk => ["^*", ">=0.0.0"],
+        caret_asterisk_spaced => ["^ *", ">=0.0.0"],
+        caret_x => ["^x", ">=0.0.0"],
+        caret_x_minor_x => ["^x.x", ">=0.0.0"],
+        caret_asterisk_minor => ["^*.1", ">=0.0.0"],
+        caret_v_asterisk => ["^v*", ">=0.0.0"],
+        caret_minor_x_patch => ["^1.x.3", ">=1.0.0 <2.0.0-0"],
+        caret_zero_minor_x_patch => ["^0.x.1", "<1.0.0-0"],
+        caret_asterisk_in_range => ["^* <2.0.0", ">=0.0.0 <2.0.0"],
+        caret_asterisk_or => ["^* || 1.0.0", ">=0.0.0||1.0.0"],
+        greater_than_asterisk => [">*", "<0.0.0-0"],
+        greater_than_asterisk_spaced => ["> *", "<0.0.0-0"],
+        greater_than_x => [">x", "<0.0.0-0"],
+        greater_than_upper_x => [">X", "<0.0.0-0"],
+        greater_than_x_full => [">x.x.x", "<0.0.0-0"],
+        greater_than_v_asterisk => [">v*", "<0.0.0-0"],
+        greater_than_asterisk_or => [">* || 1.0.0", "<0.0.0-0||1.0.0"],
+        less_than_asterisk => ["<*", "<0.0.0-0"],
+        less_than_upper_x => ["<X", "<0.0.0-0"],
         consistent => ["^1.0.1", ">=1.0.1 <2.0.0-0"],
         consistent2 => [">=1.0.1 <2.0.0-0", ">=1.0.1 <2.0.0-0"],
     ];
 
     /*
     // And these weirdos that I don't know what to do with.
-    [">X", "<0.0.0-0"],
-    ["<X", "<0.0.0-0"],
     ["<x <* || >* 2.x", "<0.0.0-0"],
     */
 
