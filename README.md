@@ -25,4 +25,4 @@ assert!(version.satisfies(&range));
 
 ## Minimum Suggested Rust Version (MSRV)
 
-You must be 1.70.0 or taller to get on this ride.
+You must be 1.88.0 or taller to get on this ride.
