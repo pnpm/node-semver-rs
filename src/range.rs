@@ -467,10 +467,20 @@ impl Range {
     Returns the minimum version that satisfies this range.
     */
     pub fn min_version(&self) -> Option<Version> {
-        // The minimum is taken over each alternative's own candidate. Taking
-        // the lowest lower bound first would let an alternative that admits
-        // nothing, such as the `>*` in `>* || 1.0.0`, hide `1.0.0`.
-        self.0
+        // npm's `minVersion`: the lowest version, if the range admits it,
+        // or else the lowest lower bound of any alternative, if the range
+        // admits that. An alternative without a lower bound, such as the
+        // empty `<0.0.0-0`, offers no candidate.
+        let mut zero = Version::from((0, 0, 0));
+        if self.satisfies(&zero) {
+            return Some(zero);
+        }
+        zero.pre_release.push(Identifier::Numeric(0));
+        if self.satisfies(&zero) {
+            return Some(zero);
+        }
+        let min = self
+            .0
             .iter()
             .filter_map(|range| match &range.lower {
                 Bound::Lower(Predicate::Including(v)) => Some(v.clone()),
@@ -483,18 +493,10 @@ impl Range {
                     }
                     Some(v)
                 }
-                Bound::Lower(Predicate::Unbounded) => {
-                    let mut zero = Version::from((0, 0, 0));
-                    if range.satisfies(&zero) {
-                        return Some(zero);
-                    }
-
-                    zero.pre_release.push(Identifier::Numeric(0));
-                    range.satisfies(&zero).then_some(zero)
-                }
-                Bound::Upper(_) => None,
+                _ => None,
             })
-            .min()
+            .min()?;
+        self.satisfies(&min).then_some(min)
     }
 }
 
@@ -2040,11 +2042,12 @@ mod min_version_tests {
             (">2 || >1.0.0-0", Some("1.0.0-0.0")),
             (">2 || >1.0.0-beta", Some("1.0.0-beta.0")),
             (">1.0.0 || >=1.0.1-beta", Some("1.0.1-beta")),
-            // An alternative that admits nothing
+            // An alternative that admits no version offers no candidate
+            (">*", None),
+            ("<*", None),
             (">* || 1.0.0", Some("1.0.0")),
             ("<* || 1.0.0", Some("1.0.0")),
-            ("<0.0.0-0 || 1.0.0", Some("1.0.0")),
-            (">* || <*", None),
+            ("<0.0.0 || 1.0.0", Some("1.0.0")),
             // Impossible range
             // TODO: this seems to parse as ">=5.0.0||<3.0.0" which is different from node.
             // (">4 <3", None),
