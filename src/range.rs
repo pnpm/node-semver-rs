@@ -29,6 +29,9 @@ impl BoundSet {
         use Predicate::*;
 
         match (lower, upper) {
+            // No version precedes `0.0.0-0`, so a set ending below it
+            // admits none.
+            (_, Upper(Excluding(v))) if v == lowest_version() => None,
             (Lower(Excluding(v1)), Upper(Including(v2)))
             | (Lower(Including(v1)), Upper(Excluding(v2)))
                 if v1 == v2 =>
@@ -42,6 +45,13 @@ impl BoundSet {
             (lower, upper) if lower < upper => Some(Self { lower, upper }),
             _ => None,
         }
+    }
+
+    /// Any version: what a wildcard such as `*`, `x`, `=*` or `^*` stands
+    /// for. It has no bound of its own, so beside another comparator it
+    /// leaves that comparator's bounds as they are, as npm drops it.
+    fn any() -> Option<Self> {
+        BoundSet::new(Bound::lower(), Bound::upper())
     }
 
     fn at_least(p: Predicate) -> Option<Self> {
@@ -156,12 +166,17 @@ impl BoundSet {
             }
 
             if self.lower < overlap.lower && overlap.upper < self.upper {
-                return Some(vec![
-                    BoundSet::new(self.lower.clone(), Upper(overlap.lower.predicate().flip()))
-                        .unwrap(),
-                    BoundSet::new(Lower(overlap.upper.predicate().flip()), self.upper.clone())
-                        .unwrap(),
-                ]);
+                // Either side can admit no version, as the part of `*` below
+                // `>=0.0.0-0` does.
+                return Some(
+                    vec![
+                        BoundSet::new(self.lower.clone(), Upper(overlap.lower.predicate().flip())),
+                        BoundSet::new(Lower(overlap.upper.predicate().flip()), self.upper.clone()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                );
             }
 
             if self.lower < overlap.lower {
@@ -439,6 +454,10 @@ impl Range {
     Returns a new range that is the set-difference between this range and `other`.
     */
     pub fn difference(&self, other: &Self) -> Option<Self> {
+        if other.0.is_empty() {
+            // Taking away a range that admits no version leaves this one.
+            return (!self.0.is_empty()).then(|| self.clone());
+        }
         let mut predicates = Vec::new();
 
         for lefty in &self.0 {
@@ -597,8 +616,17 @@ fn same_tuple(a: &Version, b: &Version) -> bool {
     a.major == b.major && a.minor == b.minor && a.patch == b.patch
 }
 
+/// `0.0.0-0`, which every other version follows.
+fn lowest_version() -> Version {
+    Version::from((0, 0, 0, 0))
+}
+
 impl fmt::Display for Range {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            // A range that admits no version, written as npm writes it.
+            return write!(f, "<{}", lowest_version());
+        }
         for (i, range) in self.0.iter().enumerate() {
             if i > 0 {
                 write!(f, "||")?;
@@ -690,69 +718,102 @@ Loose mode (all LHS are invalid in strict mode):
 TODO: add tests for all these
 */
 
+/// What a comparator, or a whole comparator set, reads as.
+enum Parsed {
+    /// The versions in a set of bounds.
+    Set(BoundSet),
+    /// No version, such as `>*`, `<0.0.0-0` or `>2.0.0 <1.0.0`.
+    Empty,
+    /// Nothing: a token that is not a comparator, which is skipped.
+    Nothing,
+}
+
+impl From<Option<BoundSet>> for Parsed {
+    fn from(set: Option<BoundSet>) -> Self {
+        set.map_or(Parsed::Empty, Parsed::Set)
+    }
+}
+
 // range-set ::= range ( logical-or range ) *
 fn range_set(input: &str) -> IResult<&str, Range, SemverParseError<&str>> {
-    map_res(bound_sets, |sets| {
-        if sets.is_empty() {
-            Err(SemverParseError {
+    map_res(separated_list0(logical_or, range), |alternatives| {
+        if alternatives
+            .iter()
+            .all(|alternative| matches!(alternative, Parsed::Nothing))
+        {
+            return Err(SemverParseError {
                 input,
                 kind: Some(SemverErrorKind::NoValidRanges),
                 context: None,
-            })
-        } else {
-            Ok(Range(sets))
+            });
         }
+        // An alternative that admits no version drops out, as npm drops
+        // null sets. When every alternative does, none is left.
+        Ok(Range(
+            alternatives
+                .into_iter()
+                .filter_map(|alternative| match alternative {
+                    Parsed::Set(set) => Some(set),
+                    _ => None,
+                })
+                .collect(),
+        ))
     })(input)
 }
 
 // logical-or ::= ( ' ' ) * '||' ( ' ' ) *
-fn bound_sets(input: &str) -> IResult<&str, Vec<BoundSet>, SemverParseError<&str>> {
-    map(separated_list0(logical_or, range), |sets| {
-        sets.into_iter().flatten().collect()
-    })(input)
-}
 fn logical_or(input: &str) -> IResult<&str, (), SemverParseError<&str>> {
     map(delimited(space0, tag("||"), space0), |_| ())(input)
 }
 
-fn range(input: &str) -> IResult<&str, Vec<BoundSet>, SemverParseError<&str>> {
+/// The versions every comparator of a set admits: an empty set as soon
+/// as two comparators share none, as npm reads it.
+fn range(input: &str) -> IResult<&str, Parsed, SemverParseError<&str>> {
     // TODO: loose parsing means that `1.2.3 foo` translates to `1.2.3`, so we
     // need to do some stuff here to filter out unwanted BoundSets.
-    map(separated_list0(space1, simple), |bs| {
-        bs.into_iter()
-            .flatten()
-            .fold(Vec::new(), |mut acc: Vec<BoundSet>, bs| {
-                if let Some(last) = acc.pop() {
-                    if let Some(bound) = last.intersect(&bs) {
-                        acc.push(bound);
-                    } else {
-                        acc.push(last);
-                        acc.push(bs);
-                    }
-                } else {
-                    acc.push(bs)
-                }
-                acc
+    map(separated_list0(space1, simple), |comparators| {
+        comparators
+            .into_iter()
+            .fold(Parsed::Nothing, |acc, comparator| match (acc, comparator) {
+                (acc, Parsed::Nothing) => acc,
+                (Parsed::Empty, _) | (_, Parsed::Empty) => Parsed::Empty,
+                (Parsed::Nothing, set) => set,
+                (Parsed::Set(left), Parsed::Set(right)) => left.intersect(&right).into(),
             })
     })(input)
 }
 
 // simple ::= primitive | partial | tilde | caret | garbage
-fn simple(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>> {
+fn simple(input: &str) -> IResult<&str, Parsed, SemverParseError<&str>> {
     alt((
-        terminated(hyphen, peek(alt((space1, tag("||"), eof)))),
-        terminated(primitive, peek(alt((space1, tag("||"), eof)))),
-        terminated(partial, peek(alt((space1, tag("||"), eof)))),
-        terminated(tilde, peek(alt((space1, tag("||"), eof)))),
-        terminated(caret, peek(alt((space1, tag("||"), eof)))),
+        map(
+            terminated(hyphen, peek(alt((space1, tag("||"), eof)))),
+            Parsed::from,
+        ),
+        map(
+            terminated(primitive, peek(alt((space1, tag("||"), eof)))),
+            Parsed::from,
+        ),
+        map(
+            terminated(partial, peek(alt((space1, tag("||"), eof)))),
+            Parsed::from,
+        ),
+        map(
+            terminated(tilde, peek(alt((space1, tag("||"), eof)))),
+            Parsed::from,
+        ),
+        map(
+            terminated(caret, peek(alt((space1, tag("||"), eof)))),
+            Parsed::from,
+        ),
         garbage,
     ))(input)
 }
 
-fn garbage(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>> {
+fn garbage(input: &str) -> IResult<&str, Parsed, SemverParseError<&str>> {
     map(
         many_till(anychar, alt((peek(space1), peek(tag("||")), eof))),
-        |_| None,
+        |_| Parsed::Nothing,
     )(input)
 }
 
@@ -764,6 +825,11 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
         map(
             tuple((operation, preceded(space0, partial_version))),
             |parsed| match parsed {
+                // A wildcard after `>=`, `<=` or `=` is the X-Range `*`, as
+                // it is in npm: any version.
+                (GreaterThanEquals | LessThanEquals | Exact, Partial { major: None, .. }) => {
+                    BoundSet::any()
+                }
                 (GreaterThanEquals, partial) => {
                     BoundSet::at_least(Predicate::Including(partial.into()))
                 }
@@ -786,11 +852,8 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                     },
                 ) => BoundSet::at_least(Predicate::Including((major + 1, 0, 0).into())),
                 // No version lies above or below every version, so `>*` and
-                // `<*` admit none. npm writes both as `<0.0.0-0`, which no
-                // version precedes, prerelease or not.
-                (GreaterThan | LessThan, Partial { major: None, .. }) => {
-                    BoundSet::at_most(Predicate::Excluding((0, 0, 0, 0).into()))
-                }
+                // `<*` admit none, as in npm.
+                (GreaterThan | LessThan, Partial { major: None, .. }) => None,
                 (GreaterThan, partial) => BoundSet::at_least(Predicate::Excluding(partial.into())),
                 (
                     LessThan,
@@ -822,9 +885,6 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                 // version the X stands for satisfies it: `<=7.x` is `<8.0.0-0`
                 // and `<=0.7.x` is `<0.8.0-0`, the same expansion the
                 // `GreaterThan` arms above and hyphen ranges below apply.
-                (LessThanEquals, Partial { major: None, .. }) => {
-                    BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
-                }
                 (
                     LessThanEquals,
                     Partial {
@@ -894,10 +954,6 @@ fn primitive(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&s
                         build: vec![],
                     })),
                 ),
-                // `=*` is the X-Range `*`, as it is in npm: any version.
-                (Exact, Partial { major: None, .. }) => {
-                    BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
-                }
             },
         ),
     )(input)
@@ -918,9 +974,7 @@ fn partial(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str
     context(
         "plain version range (ex: 1.2)",
         map(partial_version, |partial| match partial {
-            Partial { major: None, .. } => {
-                BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
-            }
+            Partial { major: None, .. } => BoundSet::any(),
             Partial {
                 major: Some(major),
                 minor: None,
@@ -991,13 +1045,22 @@ fn partial_version(input: &str) -> IResult<&str, Partial, SemverParseError<&str>
     } else {
         (input, (vec![], vec![]))
     };
+    // A wildcard ends the version, and npm ignores what follows it:
+    // `1.x.3` is `1.x`, and `x.1` is `x`.
+    let minor = major.and(minor.flatten());
+    let patch = minor.and(patch.flatten());
+    let (pre_release, build) = if patch.is_some() {
+        (pre, build)
+    } else {
+        (vec![], vec![])
+    };
     Ok((
         input,
         Partial {
             major,
-            minor: minor.flatten(),
-            patch: patch.flatten(),
-            pre_release: pre,
+            minor,
+            patch,
+            pre_release,
             build,
         },
     ))
@@ -1025,9 +1088,7 @@ fn tilde(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>>
             // A wildcard major or minor ends the version, and what follows
             // it is ignored, as it is in npm: `~*` is any version, and
             // `~1.x.3` is `~1`.
-            (_, Partial { major: None, .. }) => {
-                BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
-            }
+            (_, Partial { major: None, .. }) => BoundSet::any(),
             (
                 _,
                 Partial {
@@ -1102,9 +1163,7 @@ fn caret(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>>
                 // A wildcard major or minor ends the version, and what
                 // follows it is ignored, as it is in npm: `^*` is any
                 // version, and `^1.x.3` is `^1`.
-                Partial { major: None, .. } => {
-                    BoundSet::at_least(Predicate::Including((0, 0, 0).into()))
-                }
+                Partial { major: None, .. } => BoundSet::any(),
                 Partial {
                     major: Some(0),
                     minor: None,
@@ -1170,19 +1229,10 @@ fn hyphen(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>
         let (input, _) = tag("-")(input)?;
         let (input, _) = space1(input)?;
         let (input, upper) = partial_version(input)?;
+        // A wildcard end leaves that side of the range open, as in npm:
+        // `* - 1.2.3` is `<=1.2.3`, and `1.2.3 - *` is `>=1.2.3`.
         let upper = match upper {
-            Partial {
-                major: None,
-                minor: None,
-                patch: None,
-                ..
-            } => Predicate::Excluding(Version {
-                major: 0,
-                minor: 0,
-                patch: 0,
-                pre_release: vec![Identifier::Numeric(0)],
-                build: vec![],
-            }),
+            Partial { major: None, .. } => Predicate::Unbounded,
             Partial {
                 major: Some(major),
                 minor: None,
@@ -1209,13 +1259,12 @@ fn hyphen(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>
             }),
             partial => Predicate::Including(partial.into()),
         };
-        let bounds = if let Some(lower) = lower {
-            BoundSet::new(
+        let bounds = match lower {
+            Some(lower @ Partial { major: Some(_), .. }) => BoundSet::new(
                 Bound::Lower(Predicate::Including(lower.into())),
                 Bound::Upper(upper),
-            )
-        } else {
-            BoundSet::at_most(upper)
+            ),
+            _ => BoundSet::at_most(upper),
         };
         Ok((input, bounds))
     })(input)
@@ -1759,6 +1808,64 @@ mod satisfies_ranges_tests {
             "pre-release of the lowest release"
         );
     }
+
+    /// npm drops a wildcard beside another comparator, so the
+    /// prerelease that comparator names is admitted.
+    #[test]
+    fn wildcard_beside_a_prerelease() {
+        let alpha = Version::parse("0.0.0-alpha").unwrap();
+        for range in ["* >=0.0.0-alpha", "^* >=0.0.0-alpha", "=* >=0.0.0-alpha"] {
+            assert!(Range::parse(range).unwrap().satisfies(&alpha), "{}", range);
+        }
+        refute!(Range::parse("*").unwrap().satisfies(&alpha), "*");
+    }
+
+    #[test]
+    fn wildcard_beside_an_empty_bound() {
+        for range in ["* <0.0.0", "^* <0.0.0", "~* <0.0.0"] {
+            let range = Range::parse(range).unwrap();
+            assert!(!range.satisfies(&(0, 0, 0).into()), "{}", range);
+            assert!(!range.satisfies(&(1, 0, 0).into()), "{}", range);
+        }
+    }
+
+    #[test]
+    fn disjoint_comparators() {
+        let range = Range::parse(">2.0.0 <1.0.0").unwrap();
+
+        refute!(range.satisfies(&(0, 5, 0).into()), "below both");
+        refute!(range.satisfies(&(1, 5, 0).into()), "between");
+        refute!(range.satisfies(&(3, 0, 0).into()), "above both");
+        assert_eq!(range.min_version(), None);
+    }
+
+    #[test]
+    fn a_range_that_admits_no_version() {
+        let any = Range::any();
+        for empty in [">*", "<*", "<0.0.0-0", ">2.0.0 <1.0.0"] {
+            let empty = Range::parse(empty).unwrap();
+
+            assert!(!empty.allows_any(&any), "{} allows any of *", empty);
+            assert!(!any.allows_any(&empty), "* allows any of {}", empty);
+            assert!(!empty.allows_any(&empty), "{} allows any of itself", empty);
+            assert_eq!(any.difference(&empty), Some(any.clone()), "* - {}", empty);
+            assert_eq!(empty.difference(&any), None, "{} - *", empty);
+            assert_eq!(any.intersect(&empty), None, "* & {}", empty);
+            assert_eq!(empty.min_version(), None, "min_version of {}", empty);
+        }
+    }
+
+    /// The part of `*` below `>=0.0.0-0` admits no version, so taking
+    /// away a range that starts there leaves only what lies above it.
+    #[test]
+    fn difference_from_the_lowest_version() {
+        let range = Range::parse(">=0.0.0-0 <1.0.0").unwrap();
+
+        assert_eq!(
+            Range::any().difference(&range).unwrap().to_string(),
+            ">=1.0.0"
+        );
+    }
 }
 
 /// https://github.com/npm/node-semver/blob/master/test/fixtures/range-parse.js
@@ -1803,7 +1910,7 @@ mod tests {
         single_sided_upper_equals_bound_with_major => ["<=2", "<3.0.0-0"],
         single_sided_upper_equals_bound_with_major_x => ["<=16.x", "<17.0.0-0"],
         single_sided_upper_equals_bound_with_patch_x => ["<=1.2.x", "<1.3.0-0"],
-        single_sided_upper_equals_bound_with_asterisk => ["<=*", ">=0.0.0"],
+        single_sided_upper_equals_bound_with_asterisk => ["<=*", "*"],
         single_sided_upper_bound => ["<2.0.0", "<2.0.0"],
         major_and_minor => ["2.3", ">=2.3.0 <2.4.0-0"],
         major_dot_x => ["2.x", ">=2.0.0 <3.0.0-0"],
@@ -1833,8 +1940,8 @@ mod tests {
         either_x_version_works => ["1.2.x || 2.x", ">=1.2.0 <1.3.0-0||>=2.0.0 <3.0.0-0"],
         either_asterisk_version_works => ["1.2.* || 2.*", ">=1.2.0 <1.3.0-0||>=2.0.0 <3.0.0-0"],
         one_two_three_or_greater_than_four => ["1.2.3 || >4", "1.2.3||>=5.0.0"],
-        any_version_asterisk => ["*", ">=0.0.0"],
-        any_version_x => ["x", ">=0.0.0"],
+        any_version_asterisk => ["*", "*"],
+        any_version_x => ["x", "*"],
         whitespace_1 => [">= 1.0.0", ">=1.0.0"],
         whitespace_2 => [">=  1.0.0", ">=1.0.0"],
         whitespace_3 => [">=   1.0.0", ">=1.0.0"],
@@ -1863,54 +1970,74 @@ mod tests {
         caret_weird => ["^ 1.2 ^ 1", ">=1.2.0 <2.0.0-0"],
         loose_eq1 => ["=0.7", ">=0.7.0 <0.8.0-0"],
         loose_eq2 => ["=1", ">=1.0.0 <2.0.0-0"],
-        exact_asterisk => ["=*", ">=0.0.0"],
-        exact_asterisk_spaced => ["= *", ">=0.0.0"],
-        exact_x => ["=x", ">=0.0.0"],
-        exact_upper_x => ["=X", ">=0.0.0"],
-        exact_asterisk_full => ["=*.*.*", ">=0.0.0"],
-        exact_v_asterisk => ["=v*", ">=0.0.0"],
-        // npm rejects `=x.1`. This crate reads `x.1` as `*`, and `=x.1` too.
-        exact_x_minor => ["=x.1", ">=0.0.0"],
-        exact_asterisk_in_range => ["=* <2.0.0", ">=0.0.0 <2.0.0"],
-        exact_asterisk_or => ["=* || 1.0.0", ">=0.0.0||1.0.0"],
-        tilde_asterisk => ["~*", ">=0.0.0"],
-        tilde_asterisk_spaced => ["~ *", ">=0.0.0"],
-        tilde_x => ["~x", ">=0.0.0"],
-        tilde_x_minor_x => ["~x.x", ">=0.0.0"],
-        tilde_asterisk_minor => ["~*.1", ">=0.0.0"],
-        tilde_v_asterisk => ["~v*", ">=0.0.0"],
-        tilde_greater_than_asterisk => ["~>*", ">=0.0.0"],
-        tilde_greater_than_x_spaced => ["~ > x", ">=0.0.0"],
+        exact_asterisk => ["=*", "*"],
+        exact_asterisk_spaced => ["= *", "*"],
+        exact_x => ["=x", "*"],
+        exact_upper_x => ["=X", "*"],
+        exact_asterisk_full => ["=*.*.*", "*"],
+        exact_v_asterisk => ["=v*", "*"],
+        exact_x_minor => ["=x.1", "*"],
+        exact_asterisk_in_range => ["=* <2.0.0", "<2.0.0"],
+        exact_asterisk_or => ["=* || 1.0.0", "*||1.0.0"],
+        tilde_asterisk => ["~*", "*"],
+        tilde_asterisk_spaced => ["~ *", "*"],
+        tilde_x => ["~x", "*"],
+        tilde_x_minor_x => ["~x.x", "*"],
+        tilde_asterisk_minor => ["~*.1", "*"],
+        tilde_v_asterisk => ["~v*", "*"],
+        tilde_greater_than_asterisk => ["~>*", "*"],
+        tilde_greater_than_x_spaced => ["~ > x", "*"],
         tilde_minor_x_patch => ["~0.x.0", ">=0.0.0 <1.0.0-0"],
         tilde_greater_than_minor_x_patch => ["~>1.x.3", ">=1.0.0 <2.0.0-0"],
         tilde_asterisk_in_range => [">=1.0.0 ~*", ">=1.0.0"],
-        caret_asterisk => ["^*", ">=0.0.0"],
-        caret_asterisk_spaced => ["^ *", ">=0.0.0"],
-        caret_x => ["^x", ">=0.0.0"],
-        caret_x_minor_x => ["^x.x", ">=0.0.0"],
-        caret_asterisk_minor => ["^*.1", ">=0.0.0"],
-        caret_v_asterisk => ["^v*", ">=0.0.0"],
+        caret_asterisk => ["^*", "*"],
+        caret_asterisk_spaced => ["^ *", "*"],
+        caret_x => ["^x", "*"],
+        caret_x_minor_x => ["^x.x", "*"],
+        caret_asterisk_minor => ["^*.1", "*"],
+        caret_v_asterisk => ["^v*", "*"],
         caret_minor_x_patch => ["^1.x.3", ">=1.0.0 <2.0.0-0"],
         caret_zero_minor_x_patch => ["^0.x.1", "<1.0.0-0"],
-        caret_asterisk_in_range => ["^* <2.0.0", ">=0.0.0 <2.0.0"],
-        caret_asterisk_or => ["^* || 1.0.0", ">=0.0.0||1.0.0"],
+        caret_asterisk_in_range => ["^* <2.0.0", "<2.0.0"],
+        caret_asterisk_or => ["^* || 1.0.0", "*||1.0.0"],
         greater_than_asterisk => [">*", "<0.0.0-0"],
         greater_than_asterisk_spaced => ["> *", "<0.0.0-0"],
         greater_than_x => [">x", "<0.0.0-0"],
         greater_than_upper_x => [">X", "<0.0.0-0"],
         greater_than_x_full => [">x.x.x", "<0.0.0-0"],
         greater_than_v_asterisk => [">v*", "<0.0.0-0"],
-        greater_than_asterisk_or => [">* || 1.0.0", "<0.0.0-0||1.0.0"],
+        greater_than_asterisk_or => [">* || 1.0.0", "1.0.0"],
         less_than_asterisk => ["<*", "<0.0.0-0"],
         less_than_upper_x => ["<X", "<0.0.0-0"],
+        // A wildcard beside another comparator leaves that comparator's
+        // bounds, as npm drops it.
+        asterisk_in_range => ["* >=0.0.0-alpha", ">=0.0.0-alpha"],
+        caret_asterisk_prerelease => ["^* >=0.0.0-alpha", ">=0.0.0-alpha"],
+        asterisk_after_range => ["<2.0.0 *", "<2.0.0"],
+        greater_than_equals_asterisk => [">=*", "*"],
+        greater_than_equals_asterisk_in_range => [">=* <2.0.0", "<2.0.0"],
+        hyphen_asterisk_lower => ["* - 1.2.3", "<=1.2.3"],
+        hyphen_asterisk_upper => ["1.2.3 - *", ">=1.2.3"],
+        hyphen_asterisks => ["* - *", "*"],
+        // A set that admits no version reads as no version at all, and an
+        // alternative that admits none drops out, as in npm.
+        empty_intersection => [">2.0.0 <1.0.0", "<0.0.0-0"],
+        empty_intersection_or => [">2.0.0 <1.0.0 || 1.0.0", "1.0.0"],
+        asterisk_below_nothing => ["^* <0.0.0-0", "<0.0.0-0"],
+        greater_than_asterisk_in_range => [">* 1.0.0", "<0.0.0-0"],
+        nothing_but_empty_sets => ["<x <* || >* 2.x", "<0.0.0-0"],
+        lowest_version_bound => ["<0.0.0-0", "<0.0.0-0"],
+        reversed_hyphen => ["2.0.0 - 1.0.0", "<0.0.0-0"],
+        // A wildcard ends the version: what follows it is ignored.
+        greater_than_minor_x_patch => [">1.x.3", ">=2.0.0"],
+        greater_than_equals_minor_x_patch => [">=1.x.3", ">=1.0.0"],
+        less_than_minor_x_patch => ["<1.x.3", "<1.0.0"],
+        less_than_equals_minor_x_patch => ["<=1.x.3", "<2.0.0-0"],
+        greater_than_patch_x_prerelease => [">1.2.x-beta", ">=1.3.0"],
+        x_minor_patch => ["x.1.2", "*"],
         consistent => ["^1.0.1", ">=1.0.1 <2.0.0-0"],
         consistent2 => [">=1.0.1 <2.0.0-0", ">=1.0.1 <2.0.0-0"],
     ];
-
-    /*
-    // And these weirdos that I don't know what to do with.
-    ["<x <* || >* 2.x", "<0.0.0-0"],
-    */
 
     #[derive(Serialize, Deserialize, Eq, PartialEq)]
     struct WithVersionReq {
