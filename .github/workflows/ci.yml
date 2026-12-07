@@ -28,7 +28,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        rust: [1.70.0, stable]
+        rust: [1.88.0, stable]
         os: [ubuntu-latest, macOS-latest, windows-latest]
 
     steps:
@@ -41,6 +41,7 @@ jobs:
           components: clippy
           override: true
       - name: Clippy
+        if: matrix.rust == 'stable'
         run: cargo clippy --all -- -D warnings
       - name: Run tests
         run: cargo test --all --verbose
