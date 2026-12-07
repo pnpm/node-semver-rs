@@ -1,6 +1,8 @@
 //! `classes/range.js` and `classes/comparator.js`, as far as `validRange`
 //! goes: parsing a range into comparator sets and formatting it back.
 
+use std::collections::HashSet;
+
 use super::{js, re::re, version};
 
 /// `<0.0.0-0`: the comparator no version satisfies.
@@ -196,12 +198,13 @@ fn parse_range(range: &str) -> Option<Vec<String>> {
             }))
         })
         .collect::<Option<Vec<_>>>()?;
+    let mut seen = HashSet::new();
     let mut unique: Vec<String> = Vec::new();
     for value in values {
         if value == NULL_SET {
             return Some(vec![value]);
         }
-        if !unique.contains(&value) {
+        if seen.insert(value.clone()) {
             unique.push(value);
         }
     }
