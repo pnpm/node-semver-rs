@@ -460,37 +460,36 @@ impl Range {
     Returns the minimum version that satisfies this range.
     */
     pub fn min_version(&self) -> Option<Version> {
-        if let Some(min_bound) = self.0.iter().map(|range| &range.lower).min() {
-            match min_bound {
-                Bound::Lower(pred) => match pred {
-                    Predicate::Including(v) => Some(v.clone()),
-                    Predicate::Excluding(v) => {
-                        let mut v = v.clone();
-                        if v.is_prerelease() {
-                            v.pre_release.push(Identifier::Numeric(0))
-                        } else {
-                            v.patch += 1;
-                        }
-                        Some(v)
-                    }
-                    Predicate::Unbounded => {
-                        let mut zero = Version::from((0, 0, 0));
-                        if self.satisfies(&zero) {
-                            return Some(zero);
-                        }
-
-                        zero.pre_release.push(Identifier::Numeric(0));
-                        if self.satisfies(&zero) {
-                            return Some(zero);
-                        }
-                        None
-                    }
-                },
-                Bound::Upper(_) => None,
-            }
-        } else {
-            None
+        // npm's `minVersion`: the lowest version, if the range admits it,
+        // or else the lowest lower bound of any alternative, if the range
+        // admits that. An alternative without a lower bound, such as the
+        // empty `<0.0.0-0`, offers no candidate.
+        let mut zero = Version::from((0, 0, 0));
+        if self.satisfies(&zero) {
+            return Some(zero);
         }
+        zero.pre_release.push(Identifier::Numeric(0));
+        if self.satisfies(&zero) {
+            return Some(zero);
+        }
+        let min = self
+            .0
+            .iter()
+            .filter_map(|range| match &range.lower {
+                Bound::Lower(Predicate::Including(v)) => Some(v.clone()),
+                Bound::Lower(Predicate::Excluding(v)) => {
+                    let mut v = v.clone();
+                    if v.is_prerelease() {
+                        v.pre_release.push(Identifier::Numeric(0))
+                    } else {
+                        v.patch += 1;
+                    }
+                    Some(v)
+                }
+                _ => None,
+            })
+            .min()?;
+        self.satisfies(&min).then_some(min)
     }
 }
 
@@ -2015,6 +2014,12 @@ mod min_version_tests {
             (">2 || >1.0.0", Some("1.0.1")),
             (">2 || >1.0.0-0", Some("1.0.0-0.0")),
             (">2 || >1.0.0-beta", Some("1.0.0-beta.0")),
+            // An alternative that admits no version offers no candidate
+            (">*", None),
+            ("<*", None),
+            (">* || 1.0.0", Some("1.0.0")),
+            ("<* || 1.0.0", Some("1.0.0")),
+            ("<0.0.0 || 1.0.0", Some("1.0.0")),
             // Impossible range
             // TODO: this seems to parse as ">=5.0.0||<3.0.0" which is different from node.
             // (">4 <3", None),
