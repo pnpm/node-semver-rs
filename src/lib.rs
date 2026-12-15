@@ -31,7 +31,7 @@ mod range;
 /// [MAX_SAFE_INTEGER](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/MAX_SAFE_INTEGER).
 /// This is used to determine the maximum value for integer components in a
 /// JS-compatible way.
-pub const MAX_SAFE_INTEGER: u64 = 900_719_925_474_099;
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Maximum length of a semver string.
 pub const MAX_LENGTH: usize = 256;
@@ -817,7 +817,16 @@ mod tests {
     fn individual_version_component_has_an_upper_bound() {
         let out_of_range = MAX_SAFE_INTEGER + 1;
         let v = Version::parse(format!("1.2.{}", out_of_range));
-        assert_eq!(v.expect_err("Parse should have failed.").to_string(), "Integer component of semver string is larger than JavaScript's Number.MAX_SAFE_INTEGER: 900719925474100");
+        assert_eq!(v.expect_err("Parse should have failed.").to_string(), "Integer component of semver string is larger than JavaScript's Number.MAX_SAFE_INTEGER: 9007199254740992");
+    }
+
+    #[test]
+    fn individual_version_component_accepts_max_safe_integer() {
+        let version = Version::parse(format!("{MAX_SAFE_INTEGER}.0.{MAX_SAFE_INTEGER}")).unwrap();
+        assert_eq!(version.major, 9_007_199_254_740_991);
+        assert_eq!(version.patch, 9_007_199_254_740_991);
+        let range = Range::parse(format!("^{MAX_SAFE_INTEGER}.0.0")).unwrap();
+        assert!(range.satisfies(&version));
     }
 
     #[test]
