@@ -1249,7 +1249,9 @@ fn hyphen(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>
             partial => Predicate::Including(partial.into()),
         };
         // Checked here because `BoundSet::new` drops a reversed pair, which
-        // would hide the bound from the check in `simple`.
+        // would hide the bound from the check in `simple`. The delimiter is
+        // checked first, so a malformed endpoint still falls back to `garbage`.
+        peek(alt((space1, tag("||"), eof)))(input)?;
         if let Some(value) = upper.unsafe_component() {
             return Err(Err::Failure(SemverParseError {
                 input,
@@ -2013,6 +2015,17 @@ mod tests {
             );
         }
         assert!(Range::parse("2.0.0 - 1.0.0 || 1.0.0").is_ok());
+        let loose = Range::parse("1.0.0 || 1.0.0").unwrap();
+        for malformed in [
+            format!("1.0.0 - 1.{max}.foo || 1.0.0"),
+            format!("1.0.0 - 1.{}.foo || 1.0.0", max - 1),
+        ] {
+            assert_eq!(
+                Range::parse(&malformed).unwrap(),
+                loose,
+                "for {malformed:?}"
+            );
+        }
     }
 
     #[test]
