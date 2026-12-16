@@ -32,15 +32,9 @@ impl BoundSet {
     fn unsafe_component(&self) -> Option<u64> {
         [&self.lower, &self.upper]
             .iter()
-            .filter_map(|bound| match bound {
-                Bound::Lower(Predicate::Including(version) | Predicate::Excluding(version))
-                | Bound::Upper(Predicate::Including(version) | Predicate::Excluding(version)) => {
-                    Some(version)
-                }
-                Bound::Lower(Predicate::Unbounded) | Bound::Upper(Predicate::Unbounded) => None,
+            .find_map(|bound| match bound {
+                Bound::Lower(predicate) | Bound::Upper(predicate) => predicate.unsafe_component(),
             })
-            .flat_map(|version| [version.major, version.minor, version.patch])
-            .find(|&component| component > MAX_SAFE_INTEGER)
     }
 
     fn new(lower: Bound, upper: Bound) -> Option<Self> {
@@ -233,6 +227,20 @@ enum Predicate {
 }
 
 impl Predicate {
+    /// The first major, minor or patch number of the version that is larger
+    /// than [`MAX_SAFE_INTEGER`].
+    fn unsafe_component(&self) -> Option<u64> {
+        match self {
+            Predicate::Including(version) | Predicate::Excluding(version) => {
+                [version.major, version.minor, version.patch]
+                    .iter()
+                    .copied()
+                    .find(|&component| component > MAX_SAFE_INTEGER)
+            }
+            Predicate::Unbounded => None,
+        }
+    }
+
     fn flip(self) -> Self {
         use Predicate::*;
         match self {
@@ -1240,6 +1248,15 @@ fn hyphen(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>
             }),
             partial => Predicate::Including(partial.into()),
         };
+        // Checked here because `BoundSet::new` drops a reversed pair, which
+        // would hide the bound from the check in `simple`.
+        if let Some(value) = upper.unsafe_component() {
+            return Err(Err::Failure(SemverParseError {
+                input,
+                context: None,
+                kind: Some(SemverErrorKind::MaxIntError(value)),
+            }));
+        }
         let bounds = if let Some(lower) = lower {
             BoundSet::new(
                 Bound::Lower(Predicate::Including(lower.into())),
@@ -1985,6 +2002,8 @@ mod tests {
             format!("1.0.0 - 1.{max}"),
             format!("~1.{max}.0 <1.5.0"),
             format!("~1.{max}.0 || 1.0.0"),
+            format!("2.0.0 - 1.{max} || 1.0.0"),
+            format!("2.0.0 - {max} || 1.0.0"),
         ] {
             let error = Range::parse(&range).expect_err(&range);
             assert_eq!(
@@ -1993,6 +2012,7 @@ mod tests {
                 "for {range:?}"
             );
         }
+        assert!(Range::parse("2.0.0 - 1.0.0 || 1.0.0").is_ok());
     }
 
     #[test]
