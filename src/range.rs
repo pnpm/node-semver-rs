@@ -15,7 +15,10 @@ use nom::multi::{many_till, separated_list0};
 use nom::sequence::{delimited, preceded, terminated, tuple};
 use nom::{Err, IResult};
 
-use crate::{extras, number, Identifier, SemverError, SemverErrorKind, SemverParseError, Version};
+use crate::{
+    extras, number, Identifier, SemverError, SemverErrorKind, SemverParseError, Version,
+    MAX_SAFE_INTEGER,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct BoundSet {
@@ -24,6 +27,22 @@ struct BoundSet {
 }
 
 impl BoundSet {
+    /// The first major, minor or patch number of either bound that is
+    /// larger than [`MAX_SAFE_INTEGER`].
+    fn unsafe_component(&self) -> Option<u64> {
+        [&self.lower, &self.upper]
+            .iter()
+            .filter_map(|bound| match bound {
+                Bound::Lower(Predicate::Including(version) | Predicate::Excluding(version))
+                | Bound::Upper(Predicate::Including(version) | Predicate::Excluding(version)) => {
+                    Some(version)
+                }
+                Bound::Lower(Predicate::Unbounded) | Bound::Upper(Predicate::Unbounded) => None,
+            })
+            .flat_map(|version| [version.major, version.minor, version.patch])
+            .find(|&component| component > MAX_SAFE_INTEGER)
+    }
+
     fn new(lower: Bound, upper: Bound) -> Option<Self> {
         use Bound::*;
         use Predicate::*;
@@ -739,14 +758,26 @@ fn range(input: &str) -> IResult<&str, Vec<BoundSet>, SemverParseError<&str>> {
 
 // simple ::= primitive | partial | tilde | caret | garbage
 fn simple(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>> {
-    alt((
+    let (rest, bound_set) = alt((
         terminated(hyphen, peek(alt((space1, tag("||"), eof)))),
         terminated(primitive, peek(alt((space1, tag("||"), eof)))),
         terminated(partial, peek(alt((space1, tag("||"), eof)))),
         terminated(tilde, peek(alt((space1, tag("||"), eof)))),
         terminated(caret, peek(alt((space1, tag("||"), eof)))),
         garbage,
-    ))(input)
+    ))(input)?;
+    // A bound that a caret, tilde, x-range or `>` comparator derives by
+    // incrementing a component can pass MAX_SAFE_INTEGER. npm rejects the
+    // whole range then, and a `Failure` keeps the comparator from falling
+    // back to `garbage`, which would drop it and widen the range.
+    if let Some(value) = bound_set.as_ref().and_then(BoundSet::unsafe_component) {
+        return Err(Err::Failure(SemverParseError {
+            input,
+            context: None,
+            kind: Some(SemverErrorKind::MaxIntError(value)),
+        }));
+    }
+    Ok((rest, bound_set))
 }
 
 fn garbage(input: &str) -> IResult<&str, Option<BoundSet>, SemverParseError<&str>> {
@@ -1936,6 +1967,50 @@ mod tests {
         let expected: String = r#"{"req":"<1.2.3"}"#.into();
 
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn a_derived_bound_past_max_safe_integer_rejects_the_range() {
+        let max = MAX_SAFE_INTEGER;
+        for range in [
+            format!("~1.{max}.0"),
+            format!("^{max}.0.0"),
+            format!("^0.{max}.0"),
+            format!("^0.0.{max}"),
+            format!("{max}.x"),
+            format!("1.{max}.x"),
+            format!(">1.{max}"),
+            format!(">{max}"),
+            format!("<={max}"),
+            format!("1.0.0 - 1.{max}"),
+            format!("~1.{max}.0 <1.5.0"),
+            format!("~1.{max}.0 || 1.0.0"),
+        ] {
+            let error = Range::parse(&range).expect_err(&range);
+            assert_eq!(
+                error.kind(),
+                &SemverErrorKind::MaxIntError(max + 1),
+                "for {range:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_range_at_max_safe_integer_round_trips() {
+        let max = MAX_SAFE_INTEGER;
+        for range in [
+            format!("~{max}.0.0"),
+            format!("^{}.0.0", max - 1),
+            format!(">={max}.0.0"),
+            format!("<{max}.0.0"),
+        ] {
+            let parsed = Range::parse(&range).unwrap();
+            assert_eq!(
+                Range::parse(parsed.to_string()).unwrap(),
+                parsed,
+                "for {range:?}"
+            );
+        }
     }
 }
 

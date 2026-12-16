@@ -825,7 +825,7 @@ mod tests {
         let version = Version::parse(format!("{MAX_SAFE_INTEGER}.0.{MAX_SAFE_INTEGER}")).unwrap();
         assert_eq!(version.major, 9_007_199_254_740_991);
         assert_eq!(version.patch, 9_007_199_254_740_991);
-        let range = Range::parse(format!("^{MAX_SAFE_INTEGER}.0.0")).unwrap();
+        let range = Range::parse(format!("~{MAX_SAFE_INTEGER}.0.0")).unwrap();
         assert!(range.satisfies(&version));
     }
 
