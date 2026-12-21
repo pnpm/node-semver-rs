@@ -173,15 +173,32 @@ impl BoundSet {
     }
 
     fn allows_any(&self, other: &BoundSet) -> bool {
-        if other.upper < self.lower {
-            return false;
-        }
+        self.intersect_admitted(other).is_some()
+    }
 
-        if self.upper < other.lower {
-            return false;
-        }
+    /// The intersection as `effective_lower` reads both sets, so `*` and
+    /// `0.0.0-0` share no version. A lower end that both sets leave open
+    /// stays open.
+    fn intersect_admitted(&self, other: &Self) -> Option<Self> {
+        use Bound::*;
+        use Predicate::*;
 
-        true
+        let lower = std::cmp::max(self.effective_lower(), other.effective_lower());
+        let upper = std::cmp::min(&self.upper, &other.upper);
+        let set = BoundSet::new(lower, upper.clone())?;
+        match (&self.lower, &other.lower) {
+            (Lower(Unbounded), Lower(Unbounded)) => Some(BoundSet {
+                lower: Lower(Unbounded),
+                ..set
+            }),
+            _ => Some(set),
+        }
+    }
+
+    /// Whether the set admits any version: `<0.0.0` admits only
+    /// prereleases of `0.0.0`, and none of them.
+    fn admits_a_version(&self) -> bool {
+        BoundSet::new(self.effective_lower(), self.upper.clone()).is_some()
     }
 
     fn intersect(&self, other: &Self) -> Option<Self> {
@@ -512,7 +529,7 @@ impl Range {
 
         for lefty in &self.0 {
             for righty in &other.0 {
-                if let Some(set) = lefty.intersect(righty) {
+                if let Some(set) = lefty.intersect_admitted(righty) {
                     sets.push(set)
                 }
             }
@@ -828,7 +845,7 @@ fn range_set(input: &str) -> IResult<&str, Range, SemverParseError<&str>> {
             alternatives
                 .into_iter()
                 .filter_map(|alternative| match alternative {
-                    Parsed::Set(set) => Some(set),
+                    Parsed::Set(set) if set.admits_a_version() => Some(set),
                     _ => None,
                 })
                 .collect(),
@@ -2017,6 +2034,39 @@ mod satisfies_ranges_tests {
         }
     }
 
+    /// `*` admits no prerelease of `0.0.0`, so it shares none with a range
+    /// that admits only those.
+    #[test]
+    fn intersection_below_the_lowest_release() {
+        let parse = |range: &str| Range::parse(range).unwrap();
+        for (range, other, expected) in [
+            ("*", "0.0.0-0", None),
+            ("*", "<0.0.0-beta", None),
+            ("*", ">=0.0.0-alpha <1.0.0", Some(">=0.0.0 <1.0.0")),
+            ("*", "<1.0.0", Some("<1.0.0")),
+            ("<0.0.0-beta", "<0.0.0-alpha", Some("<0.0.0-alpha")),
+        ] {
+            let intersection = parse(range).intersect(&parse(other)).map(|r| r.to_string());
+            assert_eq!(intersection.as_deref(), expected, "{} & {}", range, other);
+            assert_eq!(
+                parse(range).allows_any(&parse(other)),
+                expected.is_some(),
+                "{} allows any of {}",
+                range,
+                other
+            );
+        }
+    }
+
+    /// `<0.0.0` admits only prereleases of `0.0.0`, and none of them, but
+    /// beside a bound that names one it admits that one.
+    #[test]
+    fn below_the_lowest_release() {
+        assert_eq!(Range::parse("<0.0.0").unwrap().to_string(), "<0.0.0-0");
+        let range = Range::parse("<0.0.0 >=0.0.0-0").unwrap();
+        assert!(range.satisfies(&"0.0.0-0".parse().unwrap()));
+    }
+
     /// A prerelease that `*` does not admit stays out of the difference.
     #[test]
     fn difference_of_a_lowest_prerelease() {
@@ -2432,7 +2482,7 @@ mod merged_intersection {
                 right
                     .0
                     .iter()
-                    .filter_map(move |righty| lefty.intersect(righty))
+                    .filter_map(move |righty| lefty.intersect_admitted(righty))
             })
             .collect();
         if sets.is_empty() {
