@@ -8,7 +8,7 @@ use serde::{
 
 use nom::branch::alt;
 use nom::bytes::complete::tag;
-use nom::character::complete::{anychar, space0, space1};
+use nom::character::complete::{anychar, digit1, space0, space1};
 use nom::combinator::{all_consuming, eof, map, map_res, opt, peek};
 use nom::error::context;
 use nom::multi::{many_till, separated_list0};
@@ -148,7 +148,28 @@ impl BoundSet {
     }
 
     fn allows_all(&self, other: &BoundSet) -> bool {
-        self.lower <= other.lower && other.upper <= self.upper
+        self.effective_lower() <= other.effective_lower() && other.upper <= self.upper
+    }
+
+    /// The lower bound as `satisfies` reads it. A set without a lower bound
+    /// admits a prerelease of `0.0.0` only if its upper bound is one, so
+    /// otherwise it starts at `>=0.0.0`, and `*` is `>=0.0.0`.
+    fn effective_lower(&self) -> Bound {
+        use Bound::*;
+        use Predicate::*;
+
+        let admits_lowest_prereleases = match &self.upper {
+            Upper(Including(v)) | Upper(Excluding(v)) => {
+                v.is_prerelease() && (v.major, v.minor, v.patch) == (0, 0, 0)
+            }
+            _ => false,
+        };
+        match self.lower {
+            Lower(Unbounded) if !admits_lowest_prereleases => {
+                Lower(Including(Version::from((0, 0, 0))))
+            }
+            _ => self.lower.clone(),
+        }
     }
 
     fn allows_any(&self, other: &BoundSet) -> bool {
@@ -172,6 +193,29 @@ impl BoundSet {
 
     fn difference(&self, other: &Self) -> Option<Vec<Self>> {
         use Bound::*;
+        use Predicate::*;
+
+        // Take the difference from `>=0.0.0` when this set admits no
+        // prerelease below it, so the prereleases of the other set's bounds
+        // don't carry into the result. `*` minus `0.0.0-alpha` is `*`.
+        let lower = self.effective_lower();
+        if lower != self.lower {
+            let floored = BoundSet::new(lower.clone(), self.upper.clone())?;
+            return floored.difference(other).map(|sets| {
+                sets.into_iter()
+                    .map(|set| {
+                        if set.lower == lower {
+                            BoundSet {
+                                lower: Lower(Unbounded),
+                                ..set
+                            }
+                        } else {
+                            set
+                        }
+                    })
+                    .collect()
+            });
+        }
 
         if let Some(overlap) = self.intersect(other) {
             if &overlap == self {
@@ -1084,8 +1128,22 @@ fn partial_version(input: &str) -> IResult<&str, Partial, SemverParseError<&str>
     let (input, _) = opt(tag("v"))(input)?;
     let (input, _) = space0(input)?;
     let (input, major) = component(input)?;
-    let (input, minor) = opt(preceded(tag("."), component))(input)?;
-    let (input, patch) = opt(preceded(tag("."), component))(input)?;
+    // npm ignores what follows a wildcard without validating it, so a
+    // number there may exceed MAX_SAFE_INTEGER.
+    let after = |wildcard: bool| {
+        move |input| {
+            if wildcard {
+                alt((component, map(digit1, |_| None)))(input)
+            } else {
+                component(input)
+            }
+        }
+    };
+    let (input, minor) = opt(preceded(tag("."), after(major.is_none())))(input)?;
+    let (input, patch) = opt(preceded(
+        tag("."),
+        after(major.is_none() || minor == Some(None)),
+    ))(input)?;
     let (input, (pre, build)) = if patch.is_some() {
         extras(input)?
     } else {
@@ -1926,6 +1984,74 @@ mod satisfies_ranges_tests {
             ">=1.0.0"
         );
     }
+
+    /// Without a lower bound, a set admits a prerelease of `0.0.0` only if
+    /// its upper bound is one, so `*` admits what `>=0.0.0` admits.
+    #[test]
+    fn containment_below_the_lowest_release() {
+        let parse = |range: &str| Range::parse(range).unwrap();
+        for (range, other) in [
+            (">=0.0.0", "*"),
+            ("*", ">=0.0.0"),
+            (">=0.0.0", "<1.0.0"),
+            ("<0.0.0-beta", "<0.0.0-alpha"),
+        ] {
+            assert!(
+                parse(range).allows_all(&parse(other)),
+                "{} allows all of {}",
+                range,
+                other
+            );
+        }
+        for (range, other) in [
+            ("*", ">=0.0.0-alpha"),
+            ("*", "<0.0.0-beta"),
+            (">=0.0.0", "<0.0.0-beta"),
+        ] {
+            assert!(
+                !parse(range).allows_all(&parse(other)),
+                "{} allows all of {}",
+                range,
+                other
+            );
+        }
+    }
+
+    /// A prerelease that `*` does not admit stays out of the difference.
+    #[test]
+    fn difference_of_a_lowest_prerelease() {
+        let parse = |range: &str| Range::parse(range).unwrap();
+        for (range, other, expected) in [
+            ("*", "0.0.0-alpha", Some("*")),
+            ("*", "<0.0.0-alpha", Some("*")),
+            ("*", ">=0.0.0-alpha <1.0.0", Some(">=1.0.0")),
+            ("*", "1.0.0", Some("<1.0.0||>1.0.0")),
+            ("*", ">=0.0.0", None),
+            (
+                "<0.0.0-beta",
+                "0.0.0-alpha",
+                Some("<0.0.0-alpha||>0.0.0-alpha <0.0.0-beta"),
+            ),
+        ] {
+            let difference = parse(range)
+                .difference(&parse(other))
+                .map(|r| r.to_string());
+            assert_eq!(difference.as_deref(), expected, "{} - {}", range, other);
+            if let Some(difference) = difference {
+                let difference = parse(&difference);
+                for version in ["0.0.0-0", "0.0.0-alpha", "0.0.0-beta.1"] {
+                    let version = Version::parse(version).unwrap();
+                    assert!(
+                        !difference.satisfies(&version) || parse(range).satisfies(&version),
+                        "{} - {} admits {}",
+                        range,
+                        other,
+                        version
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// https://github.com/npm/node-semver/blob/master/test/fixtures/range-parse.js
@@ -2095,6 +2221,12 @@ mod tests {
         less_than_equals_minor_x_patch => ["<=1.x.3", "<2.0.0-0"],
         greater_than_patch_x_prerelease => [">1.2.x-beta", ">=1.3.0"],
         x_minor_patch => ["x.1.2", "*"],
+        // What follows a wildcard is not validated, so it can pass
+        // MAX_SAFE_INTEGER.
+        minor_x_huge_patch => ["1.x.99999999999999999", ">=1.0.0 <2.0.0-0"],
+        x_huge_minor => ["x.99999999999999999", "*"],
+        hyphen_minor_x_huge_patch => ["1.x - 2.*.99999999999999999", ">=1.0.0 <3.0.0-0"],
+        tilde_minor_x_huge_patch => ["~1.x.99999999999999999", ">=1.0.0 <2.0.0-0"],
         consistent => ["^1.0.1", ">=1.0.1 <2.0.0-0"],
         consistent2 => [">=1.0.1 <2.0.0-0", ">=1.0.1 <2.0.0-0"],
     ];
